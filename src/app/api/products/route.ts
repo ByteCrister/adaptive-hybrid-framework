@@ -72,14 +72,14 @@ export async function GET(request: NextRequest): Promise<NextResponse<ProductsRe
     }
 
     // Price range
-    if (minPrice !== null || maxPrice !== null) {
+    if (minPrice || maxPrice) {
         filter.price = {};
-        if (minPrice !== null) filter.price.$gte = parseFloat(minPrice);
-        if (maxPrice !== null) filter.price.$lte = parseFloat(maxPrice);
+        if (minPrice) filter.price.$gte = parseFloat(minPrice);
+        if (maxPrice) filter.price.$lte = parseFloat(maxPrice);
     }
 
     // Minimum rating
-    if (minRating !== null) {
+    if (minRating) {
         filter.rating = { $gte: parseFloat(minRating) };
     }
 

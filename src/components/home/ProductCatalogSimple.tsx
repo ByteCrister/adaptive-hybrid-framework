@@ -1,7 +1,7 @@
 // ProductCatalogSimple.tsx
 "use client";
 
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
 import { useSimpleProductStore } from "@/store/simple-product.store";
 import { PRODUCT_CATEGORIES } from "@/types/product.types";
 import Image from "next/image";
@@ -53,7 +53,12 @@ interface ProductListViewProps {
 }
 
 const ProductListView: React.FC<ProductListViewProps> = ({ onSelectProduct }) => {
-  const { products, loadingAll, errorAll, fetchAllProducts } = useSimpleProductStore();
+  const products = useSimpleProductStore((s) => s.products);
+  const loadingAll = useSimpleProductStore((s) => s.loadingAll);
+  const errorAll = useSimpleProductStore((s) => s.errorAll);
+  const fetchAllProducts = useSimpleProductStore((s) => s.fetchAllProducts);
+  const logMetricsSummary = useSimpleProductStore((s) => s.logMetricsSummary);
+  const recordClientMaterialization = useSimpleProductStore((s) => s.recordClientMaterialization);
 
   // Local state for UI controls
   const [search, setSearch] = useState("");
@@ -63,9 +68,26 @@ const ProductListView: React.FC<ProductListViewProps> = ({ onSelectProduct }) =>
   const [itemsPerPage, setItemsPerPage] = useState(10);
   const [currentPage, setCurrentPage] = useState(1);
 
+  const firstPaintLoggedRef = useRef(false);
+  const ttiLoggedRef = useRef(false);
+  // eslint-disable-next-line react-hooks/purity
+  const mountTimeRef = useRef<number>(performance.now());
+  const requestStartRef = useRef<number>(0);
+
   // Fetch all products once on mount
   useEffect(() => {
-    fetchAllProducts();
+    requestStartRef.current = performance.now();
+    const hadInMemoryData = Object.keys(useSimpleProductStore.getState().products).length > 0;
+    fetchAllProducts().then(() => {
+      const uiUpdateTime = performance.now();
+      console.log(`[UI Latency] Products rendered after ${(uiUpdateTime - requestStartRef.current).toFixed(2)}ms`);
+
+      if (!firstPaintLoggedRef.current && hadInMemoryData) {
+        const fpTime = performance.now() - mountTimeRef.current;
+        console.log(`[First Paint with Cached Data] ${fpTime.toFixed(2)}ms after mount (in-memory store hit)`);
+        firstPaintLoggedRef.current = true;
+      }
+    }).catch(() => { /* error handled in store */ });
   }, [fetchAllProducts]);
 
   // Convert products object to array for filtering
@@ -116,6 +138,27 @@ const ProductListView: React.FC<ProductListViewProps> = ({ onSelectProduct }) =>
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setCurrentPage(1);
   }, [search, category, sortBy, sortOrder, itemsPerPage]);
+
+  // Client-side filter/sort/pagination materialization latency
+  useEffect(() => {
+    if (loadingAll || allProductsArray.length === 0) return;
+    const materializeStart = performance.now();
+    const count = paginatedProducts.length;
+    requestAnimationFrame(() => {
+      const duration = performance.now() - materializeStart;
+      console.log(`[UI Latency] Page view materialized (${count} items) after ${duration.toFixed(2)}ms`);
+      recordClientMaterialization(duration, count);
+    });
+  }, [search, category, sortBy, sortOrder, itemsPerPage, currentPage, loadingAll, allProductsArray.length, paginatedProducts.length, recordClientMaterialization]);
+
+  // Time-to-Interactive (TTI)
+  useEffect(() => {
+    if (!loadingAll && paginatedProducts.length > 0 && !ttiLoggedRef.current) {
+      const tti = performance.now() - mountTimeRef.current;
+      console.log(`[TTI] Page interactive after ${tti.toFixed(2)}ms (from component mount)`);
+      ttiLoggedRef.current = true;
+    }
+  }, [loadingAll, paginatedProducts.length]);
 
   const limitOptions = [5, 10, 20, 50];
   const sortOptions = [
@@ -169,8 +212,16 @@ const ProductListView: React.FC<ProductListViewProps> = ({ onSelectProduct }) =>
         <h2 className="text-xl font-semibold text-neutral-900 tracking-tight">
           📦 Product Catalog
         </h2>
-        <div className="text-xs text-neutral-500 bg-neutral-50 px-3 py-1 rounded-full border border-neutral-200">
-          All data loaded once • Client-side filters
+        <div className="flex gap-2">
+          <button
+            onClick={() => logMetricsSummary()}
+            className="text-xs bg-neutral-800 text-white px-3 py-1 rounded-full hover:bg-neutral-700"
+          >
+            📊 Log Metrics
+          </button>
+          <div className="text-xs text-neutral-500 bg-neutral-50 px-3 py-1 rounded-full border border-neutral-200">
+            No cache baseline • Client-side filters
+          </div>
         </div>
       </div>
 
@@ -401,13 +452,13 @@ interface ProductDetailViewProps {
 }
 
 const ProductDetailView: React.FC<ProductDetailViewProps> = ({ productId, onClose }) => {
-  const { products, loadingDetail, errorDetail, updating, updateError, fetchProductById, updateProduct } =
-    useSimpleProductStore();
-
-  const cachedProduct = products[productId];
-  const isLoading = loadingDetail[productId];
-  const isUpdating = updating[productId];
-  const err = errorDetail[productId] || updateError[productId];
+  const cachedProduct = useSimpleProductStore((s) => s.products[productId]);
+  const isLoading = useSimpleProductStore((s) => s.loadingDetail[productId]);
+  const isUpdating = useSimpleProductStore((s) => s.updating[productId]);
+  const err = useSimpleProductStore((s) => s.errorDetail[productId] || s.updateError[productId]);
+  const fetchProductById = useSimpleProductStore((s) => s.fetchProductById);
+  const updateProduct = useSimpleProductStore((s) => s.updateProduct);
+  const recordPropagationDelay = useSimpleProductStore((s) => s.recordPropagationDelay);
 
   const [editedTitle, setEditedTitle] = useState(cachedProduct?.title ?? "");
   const [updateSuccess, setUpdateSuccess] = useState(false);
@@ -433,10 +484,14 @@ const ProductDetailView: React.FC<ProductDetailViewProps> = ({ productId, onClos
     if (editedTitle === cachedProduct.title) return;
 
     setUpdateSuccess(false);
+    const mutationStart = performance.now();
     try {
       await updateProduct(productId, { title: editedTitle });
       setUpdateSuccess(true);
       setTimeout(() => setUpdateSuccess(false), 2000);
+      const propagationDelay = performance.now() - mutationStart;
+      recordPropagationDelay(propagationDelay);
+      console.log(`[Cross-View Propagation] Update reflected after ${propagationDelay.toFixed(2)}ms`);
     } catch {
       // Error is already in store
     }

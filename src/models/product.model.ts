@@ -124,10 +124,17 @@ const ProductSchema = new Schema<ProductDocument>(
 
 // Indexes for performance (matching common query patterns)
 ProductSchema.index({ id: 1 }, { unique: true }); // Primary lookup
-ProductSchema.index({ category: 1 });             // Filter by category
-ProductSchema.index({ price: 1 });                // Sorting by price
-ProductSchema.index({ rating: 1 });               // Sorting by rating
-ProductSchema.index({ title: 'text' });           // Full-text search on title
+// Category + sorting
+ProductSchema.index({ category: 1, price: 1 });
+ProductSchema.index({ category: 1, rating: 1 });
+ProductSchema.index({ category: 1, title: 1 }); // if sorting by title
+
+// Search (text) + price/rating – text index is already there, but combine with sorting
+ProductSchema.index({ title: 'text', price: 1 });
+ProductSchema.index({ title: 'text', rating: 1 });
+
+// For in‑stock filtering – add stock to category/price indexes
+ProductSchema.index({ category: 1, stock: 1, price: 1 });
 
 export const ProductModel: Model<ProductDocument> =
     mongoose.models.Product || mongoose.model<ProductDocument>('Product', ProductSchema);
