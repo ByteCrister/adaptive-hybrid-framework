@@ -7,7 +7,7 @@ import ProductCatalogSimple from './ProductCatalogSimple';
 export default function Home() {
     return (
         <main className="w-full p-4">
-            <Tabs defaultValue="hybrid-caching" className="w-full">   {/* ← removed max-w-2xl */}
+            <Tabs defaultValue="no-caching" className="w-full">
                 <TabsList className="grid w-full grid-cols-2">
                     <TabsTrigger value="no-caching">No caching</TabsTrigger>
                     <TabsTrigger value="hybrid-caching">With Hybrid cacheing</TabsTrigger>

@@ -18,7 +18,7 @@ export async function GET(request: NextRequest): Promise<NextResponse<ProductsRe
     const searchParams = request.nextUrl.searchParams;
 
     // Parse parameters
-    const limit = Math.min(parseInt(searchParams.get('limit') || '10', 10), 100);
+    const limit = Math.min(parseInt(searchParams.get('limit') || '10', 10), 1000000);
     const skip = parseInt(searchParams.get('skip') || '0', 10);
     const category = searchParams.get('category');
     const search = searchParams.get('search');

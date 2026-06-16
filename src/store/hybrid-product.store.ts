@@ -13,6 +13,14 @@ const COVERAGE_THRESHOLD = 0.7;
 const FREQ_THRESHOLD = 3;
 const FREQ_WINDOW_MS = 60 * 1000;
 
+// Memory-based cache limiting (store-specific threshold)
+/** Estimated max cache memory before LRU eviction kicks in (bytes). */
+const MEMORY_THRESHOLD_BYTES = 2 * 1024 * 1024; // 2 MB
+const ESTIMATED_BYTES_PER_PRODUCT = 500;
+const ESTIMATED_BYTES_PER_LIST_KEY = 64;
+const ESTIMATED_BYTES_PER_INTERVAL_REF = 8;
+const LIST_CACHE_KEY_OVERHEAD = ESTIMATED_BYTES_PER_LIST_KEY;
+
 // ==================== Types ====================
 interface CachedProduct extends Product {
     _cachedAt: number;
@@ -181,10 +189,180 @@ const mergeInterval = (intervals: IntervalCache[], newInterval: IntervalCache): 
     return result;
 };
 
+// ==================== Optimistic Rollback Stack (O(1) lookup) ====================
+/**
+ * Optimistic update flow:
+ * 1. Snapshot previous product state before mutation.
+ * 2. Apply updates immediately to `products[id]` for instant UI feedback.
+ * 3. Push snapshot onto this Map keyed by productId.
+ * 4. On API success: remove entry and replace with server payload.
+ * 5. On API failure: restore snapshot from this Map (rollback).
+ *
+ * Map-based stack gives O(1) push, get, and delete vs scanning an array.
+ */
+const optimisticRollbackStack = new Map<number, OptimisticUpdate>();
+
+// ==================== LRU Access Tracking ====================
+/**
+ * LRU eviction logic:
+ * - JavaScript Map preserves insertion order; re-insert on access moves entry to "most recent".
+ * - Oldest entries are evicted first when estimated memory exceeds MEMORY_THRESHOLD_BYTES.
+ * - Products with pending optimistic updates are protected from eviction.
+ */
+const productLruOrder = new Map<number, true>();
+const listCacheLruOrder = new Map<string, true>();
+
+let memoryEvictionScheduled = false;
+
+const touchProductLru = (productId: number): void => {
+    productLruOrder.delete(productId);
+    productLruOrder.set(productId, true);
+};
+
+const touchListCacheLru = (baseKey: string): void => {
+    listCacheLruOrder.delete(baseKey);
+    listCacheLruOrder.set(baseKey, true);
+};
+
+const removeProductLru = (productId: number): void => {
+    productLruOrder.delete(productId);
+};
+
+const estimateProductsMemory = (products: Record<number, CachedProduct>): number =>
+    Object.keys(products).length * ESTIMATED_BYTES_PER_PRODUCT;
+
+const estimateListCacheMemory = (listCache: Record<string, IntervalCache[]>): number => {
+    let bytes = 0;
+    for (const [baseKey, intervals] of Object.entries(listCache)) {
+        bytes += baseKey.length * 2 + LIST_CACHE_KEY_OVERHEAD;
+        for (const interval of intervals) {
+            bytes += interval.productIds.length * ESTIMATED_BYTES_PER_INTERVAL_REF + 64;
+        }
+    }
+    return bytes;
+};
+
+const estimateCacheMemory = (state: {
+    products: Record<number, CachedProduct>;
+    listCache: Record<string, IntervalCache[]>;
+    queryMetadata: Record<string, { lastFullFetch: number; total: number }>;
+}): number =>
+    estimateProductsMemory(state.products)
+    + estimateListCacheMemory(state.listCache)
+    + JSON.stringify(state.queryMetadata).length;
+
+/**
+ * Rollback mechanism:
+ * Restores the exact pre-mutation product snapshot while preserving cache timestamps
+ * so TTL semantics stay consistent and list views (which reference product IDs) remain valid.
+ */
+const buildRestoredCachedProduct = (
+    rollback: OptimisticUpdate,
+    cachedAt: number,
+    expiresAt: number,
+): CachedProduct => ({
+    ...rollback.previousState,
+    _cachedAt: cachedAt,
+    _expiresAt: expiresAt,
+});
+
+const snapshotProductForRollback = (product: CachedProduct): Product => {
+    const { _cachedAt: cachedAtMarker, _expiresAt: expiresAtMarker, ...cleanProduct } = product;
+    void cachedAtMarker;
+    void expiresAtMarker;
+    return structuredClone(cleanProduct) as Product;
+};
+
+const syncOptimisticUpdatesState = (stack: Map<number, OptimisticUpdate>): OptimisticUpdate[] =>
+    Array.from(stack.values());
+
+/**
+ * Memory threshold handling:
+ * Scheduled via queueMicrotask so reads/writes are not blocked by eviction work.
+ * Evicts LRU products first, then LRU list-cache keys if still over threshold.
+ */
+const createMemoryEvictionScheduler = (
+    get: () => ProductStoreState,
+    set: (
+        partial:
+            | ProductStoreState
+            | Partial<ProductStoreState>
+            | ((state: ProductStoreState) => Partial<ProductStoreState>)
+    ) => void,
+) => {
+    const runMemoryEviction = (): void => {
+        memoryEvictionScheduled = false;
+
+        const state = get();
+        let estimatedMemory = estimateCacheMemory(state);
+        if (estimatedMemory <= MEMORY_THRESHOLD_BYTES) {
+            return;
+        }
+
+        const protectedProductIds = new Set(optimisticRollbackStack.keys());
+        const evictedProductIds: number[] = [];
+        const evictedListKeys: string[] = [];
+
+        // Phase 1: evict least recently used products (skip pending optimistic mutations)
+        for (const productId of productLruOrder.keys()) {
+            if (estimatedMemory <= MEMORY_THRESHOLD_BYTES) break;
+            if (protectedProductIds.has(productId)) continue;
+
+            evictedProductIds.push(productId);
+            productLruOrder.delete(productId);
+            estimatedMemory -= ESTIMATED_BYTES_PER_PRODUCT;
+        }
+
+        // Phase 2: evict least recently used list-cache query keys if still over threshold
+        for (const baseKey of listCacheLruOrder.keys()) {
+            if (estimatedMemory <= MEMORY_THRESHOLD_BYTES) break;
+
+            evictedListKeys.push(baseKey);
+            listCacheLruOrder.delete(baseKey);
+            const intervals = state.listCache[baseKey] || [];
+            estimatedMemory -= baseKey.length * 2 + LIST_CACHE_KEY_OVERHEAD;
+            for (const interval of intervals) {
+                estimatedMemory -= interval.productIds.length * ESTIMATED_BYTES_PER_INTERVAL_REF + 64;
+            }
+            estimatedMemory -= JSON.stringify(state.queryMetadata[baseKey] ?? {}).length;
+        }
+
+        if (evictedProductIds.length === 0 && evictedListKeys.length === 0) {
+            return;
+        }
+
+        set((current) => {
+            const products = { ...current.products };
+            for (const id of evictedProductIds) {
+                delete products[id];
+            }
+
+            const listCache = { ...current.listCache };
+            const queryMetadata = { ...current.queryMetadata };
+            for (const baseKey of evictedListKeys) {
+                delete listCache[baseKey];
+                delete queryMetadata[baseKey];
+            }
+
+            const memoryEstimate = estimateCacheMemory({ products, listCache, queryMetadata });
+            return { products, listCache, queryMetadata, metrics: { ...current.metrics, memoryEstimate } };
+        });
+    };
+
+    return (): void => {
+        if (memoryEvictionScheduled) return;
+        memoryEvictionScheduled = true;
+        queueMicrotask(runMemoryEviction);
+    };
+};
+
 // ==================== Zustand Store ====================
 export const useHybridProductStore = create<ProductStoreState>()(
     devtools(
-        (set, get) => ({
+        (set, get) => {
+            const scheduleMemoryEviction = createMemoryEvictionScheduler(get, set);
+
+            return {
             // Initial state
             products: {},
             listCache: {},
@@ -237,12 +415,26 @@ export const useHybridProductStore = create<ProductStoreState>()(
             normalizeAndCacheProduct: (product, ttlMs = DEFAULT_TTL_MS) => {
                 const start = performance.now();
                 const now = Date.now();
-                set((state) => ({
-                    products: {
+                touchProductLru(product.id);
+                set((state) => {
+                    const products = {
                         ...state.products,
                         [product.id]: { ...product, _cachedAt: now, _expiresAt: now + ttlMs },
-                    },
-                }));
+                    };
+                    const memoryEstimate = estimateCacheMemory({
+                        products,
+                        listCache: state.listCache,
+                        queryMetadata: state.queryMetadata,
+                    });
+                    return {
+                        products,
+                        metrics: {
+                            ...state.metrics,
+                            memoryEstimate,
+                            uniqueProductsCount: Object.keys(products).length,
+                        },
+                    };
+                });
                 const duration = performance.now() - start;
                 set((state) => ({
                     metrics: {
@@ -250,6 +442,7 @@ export const useHybridProductStore = create<ProductStoreState>()(
                         cacheWriteTimes: [...state.metrics.cacheWriteTimes, duration],
                     },
                 }));
+                scheduleMemoryEviction();
             },
 
             recordRequest: (queryKey: string) => {
@@ -335,6 +528,8 @@ export const useHybridProductStore = create<ProductStoreState>()(
                             console.log(`[Performance] CACHE HIT for ${requestKey} - ${duration.toFixed(2)}ms`);
                             requestType = 'cache-hit';
                             get().recordWaterfallDepth(0);
+                            touchListCacheLru(baseKey);
+                            for (const pid of fullCoverIds) touchProductLru(pid);
                             set((state) => ({
                                 metrics: {
                                     ...state.metrics,
@@ -377,6 +572,7 @@ export const useHybridProductStore = create<ProductStoreState>()(
                             };
                             set((state) => {
                                 const existing = state.listCache[baseKey] || [];
+                                touchListCacheLru(baseKey);
                                 return {
                                     listCache: {
                                         ...state.listCache,
@@ -388,6 +584,7 @@ export const useHybridProductStore = create<ProductStoreState>()(
                         });
 
                         const fetchedResults = await Promise.all(missingFetches);
+                        touchListCacheLru(baseKey);
                         const finalProducts: Product[] = new Array(limit);
                         for (let i = 0; i < limit; i++) if (cachedProducts[i]) finalProducts[i] = cachedProducts[i]!;
                         for (const result of fetchedResults) {
@@ -462,6 +659,7 @@ export const useHybridProductStore = create<ProductStoreState>()(
                         };
                         set((state) => {
                             const existing = state.listCache[baseKey] || [];
+                            touchListCacheLru(baseKey);
                             return {
                                 listCache: { ...state.listCache, [baseKey]: mergeInterval(existing, newInterval) },
                                 queryMetadata: { ...state.queryMetadata, [baseKey]: { lastFullFetch: Date.now(), total: data.total } },
@@ -508,6 +706,7 @@ export const useHybridProductStore = create<ProductStoreState>()(
                     const cached = get().products[id];
                     if (cached && Date.now() <= cached._expiresAt) {
                         console.log(`[Cache Hit] Product ${id}`);
+                        touchProductLru(id);
                         get().recordWaterfallDepth(0);
                         return cached;
                     }
@@ -549,25 +748,48 @@ export const useHybridProductStore = create<ProductStoreState>()(
                 const mutationStart = performance.now();
                 const currentProduct = get().products[productId];
                 if (!currentProduct) throw new Error(`Product ${productId} not found in cache`);
-                const previousState = { ...currentProduct };
-                const optimisticProduct: CachedProduct = { ...currentProduct, ...updates, _cachedAt: currentProduct._cachedAt, _expiresAt: currentProduct._expiresAt };
+
+                // Snapshot full product for reliable rollback (deep clone avoids shared nested refs)
+                const previousSnapshot = snapshotProductForRollback(currentProduct);
+                const rollbackEntry: OptimisticUpdate = {
+                    productId,
+                    previousState: previousSnapshot,
+                    updates,
+                    timestamp: Date.now(),
+                };
+
+                // O(1) push onto rollback stack before applying optimistic state
+                optimisticRollbackStack.set(productId, rollbackEntry);
+
+                const optimisticProduct: CachedProduct = {
+                    ...currentProduct,
+                    ...updates,
+                    _cachedAt: currentProduct._cachedAt,
+                    _expiresAt: currentProduct._expiresAt,
+                };
+                touchProductLru(productId);
+
+                // Immediate O(1) store update for UI
                 set((state) => ({
                     products: { ...state.products, [productId]: optimisticProduct },
                     mutationLoading: { ...state.mutationLoading, [productId]: true },
                     mutationErrors: { ...state.mutationErrors, [productId]: null },
-                    optimisticUpdates: [...state.optimisticUpdates, { productId, previousState, updates, timestamp: Date.now() }],
+                    optimisticUpdates: syncOptimisticUpdatesState(optimisticRollbackStack),
                 }));
 
                 try {
                     const response = await fetch(`${API_BASE}/${productId}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(updates) });
                     if (!response.ok) throw new Error(`HTTP ${response.status}: ${response.statusText}`);
                     const serverProduct: Product = await response.json();
+
+                    // Success path: drop rollback entry and commit authoritative server payload
+                    optimisticRollbackStack.delete(productId);
                     get().normalizeAndCacheProduct(serverProduct, LONG_TTL_MS);
                     set((state) => ({
-                        optimisticUpdates: state.optimisticUpdates.filter(u => u.productId !== productId),
+                        optimisticUpdates: syncOptimisticUpdatesState(optimisticRollbackStack),
                         mutationLoading: { ...state.mutationLoading, [productId]: false },
                     }));
-                    // Record staleness window: time from mutation start to fresh data arrival
+
                     const staleness = performance.now() - mutationStart;
                     set((state) => ({
                         metrics: {
@@ -578,12 +800,30 @@ export const useHybridProductStore = create<ProductStoreState>()(
                     }));
                     return serverProduct;
                 } catch (error) {
-                    set((state) => ({
-                        products: { ...state.products, [productId]: previousState },
-                        mutationErrors: { ...state.mutationErrors, [productId]: error instanceof Error ? error.message : 'Update failed' },
-                        mutationLoading: { ...state.mutationLoading, [productId]: false },
-                        optimisticUpdates: state.optimisticUpdates.filter(u => u.productId !== productId),
-                    }));
+                    // Rollback path: restore pre-mutation snapshot from stack in a single atomic update
+                    const rollback = optimisticRollbackStack.get(productId);
+                    optimisticRollbackStack.delete(productId);
+
+                    if (rollback) {
+                        const restoredProduct = buildRestoredCachedProduct(
+                            rollback,
+                            currentProduct._cachedAt,
+                            currentProduct._expiresAt,
+                        );
+                        set((state) => ({
+                            products: { ...state.products, [productId]: restoredProduct },
+                            mutationErrors: { ...state.mutationErrors, [productId]: error instanceof Error ? error.message : 'Update failed' },
+                            mutationLoading: { ...state.mutationLoading, [productId]: false },
+                            optimisticUpdates: syncOptimisticUpdatesState(optimisticRollbackStack),
+                        }));
+                    } else {
+                        set((state) => ({
+                            mutationErrors: { ...state.mutationErrors, [productId]: error instanceof Error ? error.message : 'Update failed' },
+                            mutationLoading: { ...state.mutationLoading, [productId]: false },
+                            optimisticUpdates: syncOptimisticUpdatesState(optimisticRollbackStack),
+                        }));
+                    }
+
                     set((state) => ({
                         metrics: {
                             ...state.metrics,
@@ -595,16 +835,30 @@ export const useHybridProductStore = create<ProductStoreState>()(
             },
 
             commitOptimisticUpdate: (productId, success, serverProduct) => {
-                if (success && serverProduct) get().normalizeAndCacheProduct(serverProduct, LONG_TTL_MS);
-                else {
-                    const update = get().optimisticUpdates.find(u => u.productId === productId);
-                    if (update) {
-                        set((state) => ({
-                            products: { ...state.products, [productId]: { ...update.previousState, _cachedAt: state.products[productId]._cachedAt, _expiresAt: state.products[productId]._expiresAt } },
-                            optimisticUpdates: state.optimisticUpdates.filter(u => u.productId !== productId),
-                        }));
-                    }
+                if (success && serverProduct) {
+                    optimisticRollbackStack.delete(productId);
+                    get().normalizeAndCacheProduct(serverProduct, LONG_TTL_MS);
+                    set(() => ({
+                        optimisticUpdates: syncOptimisticUpdatesState(optimisticRollbackStack),
+                    }));
+                    return;
                 }
+
+                const rollback = optimisticRollbackStack.get(productId);
+                if (!rollback) return;
+
+                optimisticRollbackStack.delete(productId);
+                const currentCached = get().products[productId];
+                const restoredProduct = buildRestoredCachedProduct(
+                    rollback,
+                    currentCached?._cachedAt ?? Date.now(),
+                    currentCached?._expiresAt ?? Date.now() + DEFAULT_TTL_MS,
+                );
+
+                set((state) => ({
+                    products: { ...state.products, [productId]: restoredProduct },
+                    optimisticUpdates: syncOptimisticUpdatesState(optimisticRollbackStack),
+                }));
             },
 
             recordStaleness: (mutationTime: number, refreshTime: number) => {
@@ -626,14 +880,20 @@ export const useHybridProductStore = create<ProductStoreState>()(
             },
 
             invalidateProduct: (productId) => {
+                optimisticRollbackStack.delete(productId);
+                removeProductLru(productId);
                 set((state) => {
                     const newProducts = { ...state.products };
                     delete newProducts[productId];
-                    return { products: newProducts };
+                    return {
+                        products: newProducts,
+                        optimisticUpdates: syncOptimisticUpdatesState(optimisticRollbackStack),
+                    };
                 });
             },
 
             invalidateQuery: (baseKey) => {
+                listCacheLruOrder.delete(baseKey);
                 set((state) => {
                     const newListCache = { ...state.listCache };
                     delete newListCache[baseKey];
@@ -644,14 +904,29 @@ export const useHybridProductStore = create<ProductStoreState>()(
             },
 
             invalidateAll: () => {
-                set({ products: {}, listCache: {}, queryMetadata: {}, requestFrequency: {}, pendingListRequests: new Map(), pendingDetailRequests: new Map() });
+                optimisticRollbackStack.clear();
+                productLruOrder.clear();
+                listCacheLruOrder.clear();
+                set({
+                    products: {},
+                    listCache: {},
+                    queryMetadata: {},
+                    requestFrequency: {},
+                    pendingListRequests: new Map(),
+                    pendingDetailRequests: new Map(),
+                    optimisticUpdates: [],
+                });
             },
 
             clearErrors: () => set({ listErrors: {}, detailErrors: {}, mutationErrors: {} }),
 
             getCachedProduct: (id) => {
                 const product = get().products[id];
-                return product && Date.now() <= product._expiresAt ? product : null;
+                if (product && Date.now() <= product._expiresAt) {
+                    touchProductLru(id);
+                    return product;
+                }
+                return null;
             },
 
             isProductStale: (id) => {
@@ -714,12 +989,15 @@ export const useHybridProductStore = create<ProductStoreState>()(
                 const cacheSize = JSON.stringify(get().listCache).length;
                 const metadataSize = JSON.stringify(get().queryMetadata).length;
                 const totalMem = productsSize + cacheSize + metadataSize;
-                console.log(`Estimated Memory Overhead: ~${(totalMem / 1024).toFixed(1)} KB`);
+                console.log(`Estimated Memory Overhead: ~${(totalMem / 1024).toFixed(1)} KB (threshold: ${(MEMORY_THRESHOLD_BYTES / 1024).toFixed(0)} KB)`);
+                console.log(`Tracked LRU Products: ${productLruOrder.size}, LRU List Keys: ${listCacheLruOrder.size}`);
+                console.log(`Pending Optimistic Rollbacks: ${optimisticRollbackStack.size}`);
                 const dedupSize = get().pendingListRequests.size + get().pendingDetailRequests.size;
                 console.log(`Deduplication Table Size: ${dedupSize} entries`);
                 console.groupEnd();
             },
-        }),
+        };
+        },
         { name: 'ProductStore' }
     )
 );
